@@ -12,7 +12,6 @@ STUDY_BOT_TOKEN = os.environ.get("STUDY_BOT_TOKEN", "").strip()
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "1706002329"))
 
-# كود استلام الوحدات الخاص بك (بدل رقم الهاتف)
 RECEIVER_CODE = "60874600"
 
 FREE_START_CREDITS = 1
@@ -24,7 +23,12 @@ if not STUDY_BOT_TOKEN or not GEMINI_API_KEY:
     raise ValueError("يرجى إضافة STUDY_BOT_TOKEN و GEMINI_API_KEY في متغيرات البيئة.")
 
 bot = telebot.TeleBot(STUDY_BOT_TOKEN, parse_mode="HTML")
-ai_client = genai.Client(api_key=GEMINI_API_KEY)
+
+# دعم مفتاح Vertex AI Express (يبدأ بـ AQ.) ومفتاح AI Studio العادي (يبدأ بـ AIza)
+if GEMINI_API_KEY.startswith("AQ."):
+    ai_client = genai.Client(vertexai=True, api_key=GEMINI_API_KEY)
+else:
+    ai_client = genai.Client(api_key=GEMINI_API_KEY)
 
 # ================= قاعدة البيانات =================
 DB_PATH = "study_users.db"
@@ -267,7 +271,7 @@ def handle_callbacks(call):
 
         pdf_info = pending_pdfs.pop(user_id, None)
         if not pdf_info:
-            bot.answer_callback_query(call.id, "انتهت الجلسة، أرسل الملف مجدداً.", show_alert=True)
+            bot.answer_callback_query(call.id, "انتهت صلاحية الجلسة، أرسل الملف مجدداً.", show_alert=True)
             return
 
         bot.answer_callback_query(call.id, "جاري المعالجة...")
@@ -303,17 +307,27 @@ def handle_callbacks(call):
             file_info = bot.get_file(pdf_info["file_id"])
             pdf_bytes = bot.download_file(file_info.file_path)
 
-            response = ai_client.models.generate_content(
-                model="gemini-2.5-flash",
-                contents=[
-                    genai_types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf"),
-                    prompt,
-                ],
-            )
-            result_text = (response.text or "").strip()
-            if not result_text:
-                raise RuntimeError("Empty response")
+            response = None
+            last_err = None
+            for model_name in ("gemini-2.5-flash", "gemini-2.0-flash"):
+                try:
+                    response = ai_client.models.generate_content(
+                        model=model_name,
+                        contents=[
+                            genai_types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf"),
+                            prompt,
+                        ],
+                    )
+                    if response and response.text:
+                        break
+                except Exception as me:
+                    last_err = me
+                    print(f"Model {model_name} error: {me}", flush=True)
 
+            if not response or not (response.text or "").strip():
+                raise last_err or RuntimeError("لم يقم الذكاء الاصطناعي بإرجاع نص.")
+
+            result_text = response.text.strip()
             new_credits = add_credits(user_id, -1)
             bot.delete_message(call.message.chat.id, status_msg.message_id)
             send_long_text(call.message.chat.id, result_text)
@@ -322,12 +336,17 @@ def handle_callbacks(call):
                 f"✅ تمت المعالجة بنجاح! رصيدك المتبقي: <b>{new_credits}</b> ملف.",
             )
         except Exception as e:
-            print(f"PDF Error: {e}")
+            print(f"PDF Error: {e}", flush=True)
             bot.edit_message_text(
                 "❌ حدث خطأ أثناء قراءة الملف.\n<b>لم يتم خصم أي نقطة من رصيدك.</b> حاول مرة أخرى.",
                 chat_id=call.message.chat.id,
                 message_id=call.message.message_id,
             )
+            try:
+                err_short = html.escape(str(e)[:800])
+                bot.send_message(ADMIN_ID, f"⚠️ <b>تفاصيل الخطأ (تظهر لك كأدمن فقط):</b>\n<code>{err_short}</code>")
+            except Exception:
+                pass
         return
 
     if data.startswith("approve_") or data.startswith("reject_"):
@@ -372,5 +391,5 @@ def handle_callbacks(call):
                 pass
 
 if __name__ == "__main__":
-    print("Study Bot started successfully...")
+    print("Study Bot started successfully...", flush=True)
     bot.infinity_polling(timeout=60, long_polling_timeout=60)
