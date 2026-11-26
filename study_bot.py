@@ -1,5 +1,6 @@
 import os
 import io
+import time
 import html
 import base64
 import zipfile
@@ -25,7 +26,7 @@ MAX_FILE_MB = 15
 if not STUDY_BOT_TOKEN or not GEMINI_API_KEY:
     raise ValueError("يرجى إضافة STUDY_BOT_TOKEN و GEMINI_API_KEY في متغيرات البيئة.")
 
-bot = telebot.TeleBot(STUDY_BOT_TOKEN, parse_mode="HTML")
+bot = telebot.TeleBot(STUDY_BOT_TOKEN, parse_mode="HTML", num_threads=8)
 
 # ================= استخراج نص ملفات Word (.docx) =================
 def extract_docx_text(docx_bytes: bytes) -> str:
@@ -46,6 +47,29 @@ def extract_docx_text(docx_bytes: bytes) -> str:
     if not result:
         raise ValueError("ملف Word فارغ أو يحتوي على صور فقط (حوّله إلى PDF).")
     return result
+
+# ================= جلب الموديلات المتاحة تلقائياً من جوجل =================
+def fetch_available_models():
+    url = "https://generativelanguage.googleapis.com/v1beta/models"
+    headers = {"X-goog-api-key": GEMINI_API_KEY}
+    try:
+        r = requests.get(url, headers=headers, timeout=15)
+        if r.status_code != 200:
+            return []
+        models = []
+        for m in r.json().get("models", []):
+            methods = m.get("supportedGenerationMethods", [])
+            name = m.get("name", "").replace("models/", "")
+            low = name.lower()
+            if "generateContent" in methods and "gemini" in low:
+                if not any(x in low for x in ("embedding", "imagen", "veo", "tts", "audio", "robotics", "computer-use", "gemini-1.", "gemini-2.0")):
+                    models.append(name)
+        flash = [m for m in models if "flash" in m.lower()]
+        other = [m for m in models if "flash" not in m.lower()]
+        return flash + other
+    except Exception as e:
+        print(f"Fetch models error: {e}", flush=True)
+        return []
 
 # ================= الاتصال المباشر بـ Gemini API =================
 def call_gemini(prompt: str, file_bytes: bytes = None, mime_type: str = None, extra_text: str = None) -> str:
@@ -71,11 +95,21 @@ def call_gemini(prompt: str, file_bytes: bytes = None, mime_type: str = None, ex
 
     payload = {"contents": [{"parts": parts}]}
 
+    # بناء قائمة الموديلات بالترتيب + الموديلات المتاحة فعلياً في حسابك
+    priority = ["gemini-flash-latest", "gemini-flash-lite-latest", "gemini-3.8-flash"]
+    dynamic = fetch_available_models()
+    models_to_try = []
+    for m in priority + dynamic:
+        if m not in models_to_try:
+            models_to_try.append(m)
+        if len(models_to_try) >= 6:
+            break
+
     errors = []
-    for model_name in ("gemini-3.8-flash", "gemini-flash-latest"):
+    for model_name in models_to_try:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
         try:
-            resp = requests.post(url, headers=headers, json=payload, timeout=120)
+            resp = requests.post(url, headers=headers, json=payload, timeout=(15, 75))
             if resp.status_code == 200:
                 data = resp.json()
                 candidates = data.get("candidates", [])
@@ -85,10 +119,13 @@ def call_gemini(prompt: str, file_bytes: bytes = None, mime_type: str = None, ex
                         p.get("text", "") for p in res_parts if not p.get("thought")
                     ).strip()
                     if text:
+                        print(f"Success with model: {model_name}", flush=True)
                         return text
                 err_msg = f"{model_name}: Empty response"
             else:
-                err_msg = f"{model_name} HTTP {resp.status_code}: {resp.text[:350]}"
+                err_msg = f"{model_name} HTTP {resp.status_code}: {resp.text[:250]}"
+                if resp.status_code in (503, 429):
+                    time.sleep(2)
             print(err_msg, flush=True)
             errors.append(err_msg)
         except Exception as e:
@@ -254,7 +291,7 @@ def handle_recharge(message):
     )
     bot.send_message(message.chat.id, text)
 
-# ================= استقبال الملفات (PDF / Word / صور كملف) =================
+# ================= استقبال الملفات =================
 @bot.message_handler(content_types=["document"])
 def handle_document(message):
     user_id = message.from_user.id
@@ -314,14 +351,13 @@ def handle_document(message):
         reply_markup=kb,
     )
 
-# ================= استقبال الصور (شحن رصيد أو دراسة) =================
+# ================= استقبال الصور =================
 @bot.message_handler(content_types=["photo"])
 def handle_photo(message):
     user_id = message.from_user.id
     register_user_if_new(user_id)
     photo_id = message.photo[-1].file_id
 
-    # إذا كان الطالب ضغط شحن الرصيد، نعتبر الصورة إثبات تحويل مباشرة
     if user_id in waiting_for_receipt:
         waiting_for_receipt.discard(user_id)
         send_receipt_to_admin(message.from_user, photo_id)
@@ -332,7 +368,6 @@ def handle_photo(message):
         )
         return
 
-    # وإلا نعتبرها صورة دراسية (مع زر احتياطي لو كانت تحويل رصيد)
     credits = get_credits(user_id)
     pending_files[user_id] = {
         "file_id": photo_id,
@@ -353,11 +388,12 @@ def handle_photo(message):
 
     kb.add(tg_types.InlineKeyboardButton("🧾 لا، هذه صورة تحويل وحدات (للشحن)", callback_data="is_receipt"))
 
-    msg_text = (
+    bot.reply_to(
+        message,
         f"🖼 تم استلام الصورة!\n💰 رصيدك الحالي: <b>{credits}</b>\n\n"
-        "اختر ما تريد فعله بهذه الصورة:"
+        "اختر ما تريد فعله بهذه الصورة:",
+        reply_markup=kb,
     )
-    bot.reply_to(message, msg_text, reply_markup=kb)
 
 # ================= معالجة الأزرار =================
 @bot.callback_query_handler(func=lambda call: True)
