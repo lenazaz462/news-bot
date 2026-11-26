@@ -3,3 +3,4 @@ beautifulsoup4
 google-generativeai
 pyTelegramBotAPI
 google-genai
+pg8000
