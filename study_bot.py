@@ -1,11 +1,11 @@
 import os
 import html
+import base64
 import sqlite3
 import threading
+import requests
 import telebot
 from telebot import types as tg_types
-from google import genai
-from google.genai import types as genai_types
 
 # ================= الإعدادات الأساسية =================
 STUDY_BOT_TOKEN = os.environ.get("STUDY_BOT_TOKEN", "").strip()
@@ -24,11 +24,53 @@ if not STUDY_BOT_TOKEN or not GEMINI_API_KEY:
 
 bot = telebot.TeleBot(STUDY_BOT_TOKEN, parse_mode="HTML")
 
-# دعم مفتاح Vertex AI Express (يبدأ بـ AQ.) ومفتاح AI Studio العادي (يبدأ بـ AIza)
-if GEMINI_API_KEY.startswith("AQ."):
-    ai_client = genai.Client(vertexai=True, api_key=GEMINI_API_KEY)
-else:
-    ai_client = genai.Client(api_key=GEMINI_API_KEY)
+# ================= الاتصال المباشر بـ Gemini API =================
+def call_gemini_pdf(pdf_bytes: bytes, prompt: str) -> str:
+    b64_pdf = base64.b64encode(pdf_bytes).decode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "X-goog-api-key": GEMINI_API_KEY,
+    }
+    payload = {
+        "contents": [
+            {
+                "parts": [
+                    {
+                        "inlineData": {
+                            "mimeType": "application/pdf",
+                            "data": b64_pdf,
+                        }
+                    },
+                    {"text": prompt},
+                ]
+            }
+        ]
+    }
+
+    last_err = ""
+    for model_name in ("gemini-flash-latest", "gemini-2.5-flash", "gemini-2.0-flash"):
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+        try:
+            resp = requests.post(url, headers=headers, json=payload, timeout=120)
+            if resp.status_code == 200:
+                data = resp.json()
+                candidates = data.get("candidates", [])
+                if candidates:
+                    parts = candidates[0].get("content", {}).get("parts", [])
+                    text = "".join(
+                        p.get("text", "") for p in parts if not p.get("thought")
+                    ).strip()
+                    if text:
+                        return text
+                last_err = f"{model_name}: Empty response"
+            else:
+                last_err = f"{model_name} HTTP {resp.status_code}: {resp.text[:500]}"
+                print(last_err, flush=True)
+        except Exception as e:
+            last_err = f"{model_name} Exception: {e}"
+            print(last_err, flush=True)
+
+    raise RuntimeError(last_err or "فشل الاتصال بـ Gemini")
 
 # ================= قاعدة البيانات =================
 DB_PATH = "study_users.db"
@@ -307,28 +349,9 @@ def handle_callbacks(call):
             file_info = bot.get_file(pdf_info["file_id"])
             pdf_bytes = bot.download_file(file_info.file_path)
 
-            response = None
-            last_err = None
-            for model_name in ("gemini-2.5-flash", "gemini-2.0-flash"):
-                try:
-                    response = ai_client.models.generate_content(
-                        model=model_name,
-                        contents=[
-                            genai_types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf"),
-                            prompt,
-                        ],
-                    )
-                    if response and response.text:
-                        break
-                except Exception as me:
-                    last_err = me
-                    print(f"Model {model_name} error: {me}", flush=True)
-
-            if not response or not (response.text or "").strip():
-                raise last_err or RuntimeError("لم يقم الذكاء الاصطناعي بإرجاع نص.")
-
-            result_text = response.text.strip()
+            result_text = call_gemini_pdf(pdf_bytes, prompt)
             new_credits = add_credits(user_id, -1)
+
             bot.delete_message(call.message.chat.id, status_msg.message_id)
             send_long_text(call.message.chat.id, result_text)
             bot.send_message(
@@ -344,7 +367,7 @@ def handle_callbacks(call):
             )
             try:
                 err_short = html.escape(str(e)[:800])
-                bot.send_message(ADMIN_ID, f"⚠️ <b>تفاصيل الخطأ (تظهر لك كأدمن فقط):</b>\n<code>{err_short}</code>")
+                bot.send_message(ADMIN_ID, f"⚠️ <b>تفاصيل الخطأ:</b>\n<code>{err_short}</code>")
             except Exception:
                 pass
         return
